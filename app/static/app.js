@@ -33,6 +33,8 @@
     String(s == null ? '' : s)
       .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
       .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  // 触屏没有 hover，操作按钮得靠点气泡唤出；桌面保留 hover
+  const COARSE = window.matchMedia('(hover: none)').matches;
 
   // ---------------------------------------------------------------- 工具
   const pad = (n) => String(n).padStart(2, '0');
@@ -434,9 +436,30 @@
     } catch (e) {}
   }
 
+  // ---------------------------------------------------------------- 清空会话
+  function syncClearBtn() {
+    const btn = $('btn-clear');
+    if (btn) btn.classList.toggle('hidden', !(S.view === 'sms' && S.peer));
+  }
+
+  async function clearThread() {
+    if (!S.peer) return;
+    if (!confirm(`清空与 ${shortPeer(S.peer)} 的全部短信？删除后无法恢复`)) return;
+    try {
+      const r = await api(`/messages?peer=${encodeURIComponent(S.peer)}`, { method: 'DELETE' });
+      S.messages = [];
+      renderMessages(false);
+      scheduleThreads();
+      toast(r.deleted ? `已删除 ${r.deleted} 条` : '没有可删除的短信', 'ok');
+    } catch (e) {
+      toast(e.message, 'err');
+    }
+  }
+
   let renderToken = 0;
   function renderMessages(scrollBottom) {
     const view = $('chat-view');
+    syncClearBtn();
     if (!S.peer) {
       view.innerHTML = `
         <div class="empty">
@@ -533,6 +556,15 @@
     }, 'del'));
 
     bubble.appendChild(tools);
+    // 触屏没有 hover：点一下气泡展开操作条，点别的气泡或再点一下就收起
+    if (COARSE) {
+      bubble.addEventListener('click', (e) => {
+        if (e.target.closest('.bubble-tools')) return;
+        const opened = wrap.classList.contains('show-tools');
+        document.querySelectorAll('.msg.show-tools').forEach((n) => n.classList.remove('show-tools'));
+        if (!opened) wrap.classList.add('show-tools');
+      });
+    }
     wrap.appendChild(bubble);
     return wrap;
   }
@@ -595,6 +627,7 @@
       if (S.peer) loadMessages(false);
     } catch (e) { toast(e.message, 'err'); }
   });
+  $('btn-clear').addEventListener('click', clearThread);
 
   // ---------------------------------------------------------------- 新短信
   $('btn-compose').addEventListener('click', () => {
@@ -642,6 +675,7 @@
     $('top-title').textContent = VIEW_TITLE[view] || view;
     $('btn-refresh').classList.toggle('hidden', view !== 'sms');
     $('btn-compose').classList.toggle('hidden', view !== 'sms');
+    syncClearBtn();
 
     if (view === 'sms') {
       $('chat-view').classList.remove('hidden');
