@@ -116,7 +116,29 @@ if [ "$MODE" = "switch" ]; then
         warn "旧目录也没有 .env —— 首次启动会自动生成（登录密码见容器日志）"
     fi
 
-    # 4b. data —— 软链接共享，避免两份数据分叉
+    # 4b. 凭据体检 —— 只读比对，绝不改写 .env
+    # 本脚本对 .env 只有「不存在才复制」这一种动作；这里再把差异显式喊出来，
+    # 免得新旧目录各有一份 .env、悄悄换了密码或 SIM PIN（PIN 连错三次会锁卡）。
+    env_get() { sed -n "s/^$1=//p" "$2" 2>/dev/null | tail -1 | tr -d '"' | tr -d "'"; }
+    if [ -f "$OLD_DIR/.env" ] && [ -f "$SELF_DIR/.env" ] && [ "$OLD_DIR" != "$SELF_DIR" ]; then
+        for k in AUTH_PASSWORD SIM_PIN SECRET_KEY; do
+            v_old="$(env_get "$k" "$OLD_DIR/.env")"
+            v_new="$(env_get "$k" "$SELF_DIR/.env")"
+            if [ "$v_old" != "$v_new" ]; then
+                warn "$k 两份 .env 不一致（旧 ${#v_old} 字符 / 新 ${#v_new} 字符）——
+    脚本不会替你改，但升级后会以新目录那份为准，确认是你有意改的"
+                if [ "$k" = "SIM_PIN" ]; then
+                    warn "SIM_PIN 尤其注意：错的 PIN 连试 3 次会把卡锁住，只能用 PUK 解"
+                fi
+            fi
+        done
+        if [ "$(md5sum < "$OLD_DIR/.env" 2>/dev/null | cut -d' ' -f1)" = \
+             "$(md5sum < "$SELF_DIR/.env" 2>/dev/null | cut -d' ' -f1)" ]; then
+            ok "两份 .env 完全一致（密码 / PIN / 密钥均未变）"
+        fi
+    fi
+
+    # 4c. data —— 软链接共享，避免两份数据分叉
     if [ -e "$SELF_DIR/data" ]; then
         if [ -L "$SELF_DIR/data" ]; then
             ok "data 已是软链接 → $(readlink "$SELF_DIR/data")"

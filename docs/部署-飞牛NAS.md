@@ -269,8 +269,23 @@ docker compose start
 **升级（推荐）**：用仓库里的 `scripts/upgrade.sh`。它会自动备份、复用旧 `.env`、健康检查失败自动回滚：
 
 ```bash
-./scripts/upgrade.sh /vol1/1000/docker/sms-gateway /vol1/1000/docker/sms-gateway-1.1.12
+cd /vol1/1000/docker/sms-gateway-1.1.17
+./scripts/upgrade.sh              # 原地升级；换目录解压则自动切到新目录
+./scripts/upgrade.sh --dry-run    # 只打印计划，不改任何东西
 ```
+
+> **凭据不会被改动**：升级脚本对 `.env` 只有「新目录没有才从旧目录 `cp -p`」这一种动作，
+> 从不写入 `AUTH_PASSWORD` / `SECRET_KEY` / `SIM_PIN`。新旧目录都带 `.env` 时，它会**只读比对**
+> 这三项：一致就打一行「两份 .env 完全一致」，不一致只告警并说明升级后以新目录为准，
+> 尤其会对 `SIM_PIN` 单独提醒（PIN 错三次会锁卡，只能用 PUK 解）。
+>
+> 升级后想复核，可执行：
+>
+> ```bash
+> docker inspect sms-gateway --format '{{range .Config.Env}}{{println .}}{{end}}' | grep -E 'AUTH_PASSWORD|SIM_PIN'
+> ```
+>
+> 输出应与 `.env` 一致（`SIM_PIN` 大多数国内卡为空，属正常）。
 
 **手工升级**要注意：发布包只有 `.env.example`，**不含真实 `.env`**（避免密码进 git）。所以必须从旧目录把 `.env` 复制过来：
 
