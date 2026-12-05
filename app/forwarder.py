@@ -172,10 +172,19 @@ async def _send_webhook(target: dict, msg: dict, rule: dict, timeout: float) -> 
         }
 
     is_json = isinstance(body, (dict, list))
-    async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
-        resp = await client.post(url, json=body if is_json else None,
-                                 content=None if is_json else body,
-                                 headers=headers)
+    try:
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+            resp = await client.post(url, json=body if is_json else None,
+                                     content=None if is_json else body,
+                                     headers=headers)
+    except httpx.HTTPError as exc:
+        # httpx 的超时/协议异常 str 常常是空串，直接透传会变成「失败()」，
+        # 界面上完全看不出是连不上、超时还是 TLS 被断。补上异常类型名。
+        detail = str(exc).strip()
+        raise ForwardError(f"{type(exc).__name__}: {detail}" if detail
+                           else type(exc).__name__) from exc
+    except OSError as exc:
+        raise ForwardError(f"网络不可达 {type(exc).__name__}: {exc}".strip()) from exc
     if resp.status_code >= 300:
         raise ForwardError(f"HTTP {resp.status_code}: {resp.text[:200]}")
 
@@ -330,7 +339,8 @@ async def dispatch(msg: dict, modem, retry_limit: int = 3) -> tuple[bool, str]:
                     ok = True
                     break
                 except Exception as exc:
-                    last_err = str(exc)[:300]
+                    # 兜底：任何异常都不能让详情变成空串，否则界面只剩「失败()」
+                    last_err = (str(exc).strip() or type(exc).__name__)[:300]
                     db.add_log("warn", "forward", f"{label} 第{attempt}次失败: {last_err}")
                     if attempt < retry_limit:
                         await asyncio.sleep(min(2 ** attempt, 8))

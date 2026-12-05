@@ -12,9 +12,10 @@ import time
 from datetime import datetime
 
 from .config import settings
+from .dbglog import PduLogReader, dbg_ports
 from .modem import Modem, SendResult, SmsEntry, port_error_hint
 from .operator import operator_from_imsi
-from .pdu import DecodedSms
+from .pdu import DecodedSms, decode_pdu, looks_garbled
 
 try:
     import serial
@@ -72,6 +73,9 @@ class LuatosModem:
         self._sim_epoch_iccid = ""     # 本窗口观测到的 ICCID，用于识别换卡
         self._ever_ready = False       # 本窗口内是否见过 SIM 就绪
         self._sim_events: list[str] = []   # 待上行的 SIM 状态变化，由 read_status 取走
+        # 原始 PDU 直采：内核解字母数字发件人时会错位，正文只能靠真 PDU 重建
+        self._dbg_readers: list[PduLogReader] = []
+        self._dbg_started = False
 
     # ------------------------------------------------------------------ 串口
     def _write_line(self, line: str) -> None:
@@ -155,6 +159,7 @@ class LuatosModem:
                 if st:
                     self._last_status = st
                 self.info["bridge"] = "online"
+                self._start_dbg_async()
                 return True
             time.sleep(0.3)
 
@@ -164,6 +169,7 @@ class LuatosModem:
 
     def close(self) -> None:
         self._stop.set()
+        self._stop_dbg()
         reader = self._reader
         self._reader = None
         if reader and reader.is_alive():
@@ -227,6 +233,11 @@ class LuatosModem:
         if head == "+BOOT":
             # 固件脚本重跑 = 模块重启过：这是全新的一次 SIM 机会，预算归零
             self._reset_sim_epoch("检测到模块重启")
+            # 脚本版本只在启动时上报一次，必须立刻记下来：
+            # 它是判断「PDU 直采为什么没生效」的唯一远程依据（sms.debug 是 1.1.3 才有的）
+            ver = str(payload.get("ver") or "") if isinstance(payload, dict) else ""
+            if ver:
+                self.info["script_version"] = ver
 
         if head in ("+STATUS", "+HB", "+READY") and payload:
             self._last_status = payload
@@ -237,20 +248,87 @@ class LuatosModem:
         self._cache[head] = payload if payload else {"_raw": body}
         self._event(head).set()
 
+    # ------------------------------------------------------------------ PDU 直采
+    def _start_dbg_async(self) -> None:
+        """挂上日志口监听。放后台线程做，别拖慢握手。"""
+        if not settings.pdu_decode:
+            return
+        # 重连时旧监听可能已经因为串口失效而退出，别把它当成「已经挂好」
+        if self._dbg_started and any(r.connected for r in self._dbg_readers):
+            return
+        self._stop_dbg()
+        self._dbg_started = True
+        threading.Thread(target=self._start_dbg, name=f"dbg-attach-{self.port}",
+                         daemon=True).start()
+
+    def _start_dbg(self) -> None:
+        try:
+            ports = dbg_ports(self.port)
+        except Exception as exc:
+            self.info["pdu_log"] = f"探测失败: {exc}"
+            return
+        if not ports:
+            self.info["pdu_log"] = ""
+            return
+        for port in ports:
+            reader = PduLogReader(port)
+            if reader.start():
+                self._dbg_readers.append(reader)
+        if self._dbg_readers:
+            self.info["pdu_log"] = ", ".join(r.port for r in self._dbg_readers)
+
+    def _stop_dbg(self) -> None:
+        for reader in self._dbg_readers:
+            reader.stop()
+        self._dbg_readers.clear()
+        self._dbg_started = False
+
+    def _take_pdu(self) -> str:
+        for reader in self._dbg_readers:
+            pdu = reader.pop_recent()
+            if pdu:
+                return pdu
+        return ""
+
     def _enqueue_sms(self, payload: dict) -> None:
         text = str(payload.get("txt") or "")
         sender = str(payload.get("num") or "").strip() or "unknown"
         ts = payload.get("ts")
+        module_payload = json.dumps(payload, ensure_ascii=False)
+        encoding = "ucs2" if any("\u4e00" <= ch <= "\u9fff" for ch in text) else "gsm7"
+        extra: dict = {}
+
+        # 内核解字母数字发件人会把地址长度当字符数（多读 4 字节），正文整体错位。
+        # 日志口抓到原始 PDU 时用网关自己的解码器重建，设备侧解坏的那条才有救。
+        pdu = self._take_pdu()
+        raw = module_payload
+        if pdu:
+            raw = pdu
+            extra["module_text"] = text
+            try:
+                sms = decode_pdu(pdu)
+            except Exception as exc:
+                sms = None
+                extra["pdu_error"] = str(exc)[:120]
+            if sms and sms.kind == "deliver" and sms.text.strip():
+                extra["pdu_text"] = sms.text[:400]
+                if looks_garbled(text) and not looks_garbled(sms.text):
+                    extra["pdu_fixed"] = True
+                    text = sms.text
+                    encoding = sms.encoding
+                    sender = (sms.sender or "").strip() or sender
+
         decoded = DecodedSms(
             kind="deliver",
             sender=sender,
             text=text,
             timestamp=_now_iso(ts) if ts else _now_iso(),
-            encoding="ucs2" if any("\u4e00" <= ch <= "\u9fff" for ch in text) else "gsm7",
-            raw=json.dumps(payload, ensure_ascii=False),
+            encoding=encoding,
+            raw=raw,
+            extra=extra,
         )
         with self._queue_lock:
-            self._queue.append(SmsEntry(index=0, status=0, pdu="", decoded=decoded))
+            self._queue.append(SmsEntry(index=0, status=0, pdu=raw, decoded=decoded))
             self.new_sms_count += 1
 
     # ------------------------------------------------------------------ SIM PIN

@@ -149,6 +149,45 @@ try:
 except Exception as exc:  # noqa: BLE001
     check(f"SMTP 主题净化（异常: {exc}）", "未抛异常", "抛异常了")
 
+# ------------------------------------------------------- 空消息异常不能吞成「失败()」
+# httpx 的 ConnectTimeout/SSLEOFError 在未带自定义消息时 str() 为空，
+# 旧代码直接 str(exc) 存进详情，界面上只剩「失败()」，完全无法定位。
+# 实测踩过：自建 bark 域名在公网只剩 IPv6，容器无 IPv6 路由 -> TLS EOF。
+import asyncio  # noqa: E402
+import app.db as db  # noqa: E402
+
+
+class _SilentError(Exception):
+    def __str__(self):
+        return ""
+
+
+async def _dispatch_with_blank_error():
+    orig_send = fw._send_webhook
+    orig_rules = db.list_rules
+    orig_log = db.add_log
+    orig_setting = db.get_setting
+    try:
+        fw._send_webhook = lambda *a, **k: (_ for _ in ()).throw(_SilentError())
+        db.list_rules = lambda enabled_only=True: [
+            {"name": "全部转发", "enabled": 1, "match_type": "all", "pattern": "",
+             "targets": [{"type": "webhook", "url": "https://x/y", "enabled": True}]}
+        ]
+        db.add_log = lambda *a, **k: None
+        db.get_setting = lambda k, d="": "3" if k == "webhook_timeout" else d
+        return await fw.dispatch({"peer": "1", "text": "t", "ts": ""}, None, retry_limit=1)
+    finally:
+        fw._send_webhook = orig_send
+        db.list_rules = orig_rules
+        db.add_log = orig_log
+        db.get_setting = orig_setting
+
+
+_ok_flag, _detail = asyncio.run(_dispatch_with_blank_error())
+check_true("空消息异常：判定为失败", _ok_flag is False)
+check_true("空消息异常：详情里带异常类型名", "_SilentError" in _detail)
+
+
 print()
 if FAILED:
     print(f"{len(FAILED)} 项失败:")

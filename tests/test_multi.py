@@ -195,6 +195,56 @@ async def main() -> int:
     ok("老库自动补上 device_id 列", "device_id" in cols)
     check("老数据仍可读", len(db.list_messages(limit=5)), 1)
 
+    # --- 2. 同一台模组被注册成两条运行时（IMEI 读取失败的那一轮产生幽灵条目）---
+    #     真实案例：两块 iSerial 撞车的 Air780EPM，探测时 IMEI 偶尔读不到，
+    #     旧代码 `key = imei or group` 就会多注册一条，抢同一个串口，
+    #     设备列表里翻倍（用户看到「4 台设备」）。
+    from types import SimpleNamespace
+
+    gw2 = Gateway()
+    real_a = FakeModem("860000000000001", "/dev/ttyACM5", "+8613800000001")
+    real_b = FakeModem("860000000000002", "/dev/ttyACM8", "+8613800000002")
+    rt_a = DeviceRuntime(key="860000000000001", modem=real_a,
+                         port="/dev/ttyACM5", usb_group="1-1.2")
+    rt_a.device_id = "860000000000001"
+    rt_a.state = {"connected": True}
+    ghost_a = DeviceRuntime(key="1-1.2", modem=FakeModem("860000000000001", "/dev/ttyACM5", ""),
+                            port="/dev/ttyACM5", usb_group="1-1.2")
+    ghost_a.device_id = "860000000000001"
+    ghost_a.state = {"connected": False, "error": "PING 超时"}
+    ghost_b = DeviceRuntime(key="usb-Composite_000000000001", modem=FakeModem("860000000000002", "/dev/ttyACM8", ""),
+                            port="/dev/ttyACM8", usb_group="usb-Composite_000000000001")
+    ghost_b.device_id = "860000000000002"
+    ghost_b.state = {"connected": True}
+    rt_b = DeviceRuntime(key="860000000000002", modem=real_b,
+                         port="/dev/ttyACM8", usb_group="1-1.1")
+    rt_b.device_id = "860000000000002"
+    rt_b.state = {"connected": False, "error": "PING 超时"}
+    gw2.devices = {rt.key: rt for rt in (rt_a, ghost_a, rt_b, ghost_b)}
+    gw2.primary_key = rt_a.key
+    check("修复前：注册表里 4 条", len(gw2.devices), 4)
+    check("键冲突不覆盖，加后缀", gw2._unique_key("1-1.2"), "1-1.2#2")
+    await gw2._prune_duplicates()
+    check("清理后只剩 2 条", len(gw2.devices), 2)
+    check("保留的是在线的那条（A）",
+          [rt.key for rt in gw2.devices.values() if rt.device_id == "860000000000001"],
+          ["860000000000001"])
+    check("保留的是在线的那条（B）",
+          [rt.key for rt in gw2.devices.values() if rt.device_id == "860000000000002"],
+          ["860000000000002"])
+    check("key 归一为 IMEI，不残留拓扑名",
+          sorted(gw2.devices), ["860000000000001", "860000000000002"])
+
+    # 探测结果对号：IMEI 命中 / IMEI 丢失按端口命中 / 换口后按拓扑组命中
+    probe_hit = SimpleNamespace(imei="860000000000001", group="1-1.2", port="/dev/ttyACM9", kind="luatos")
+    check("探测对号：IMEI 优先", gw2._match_runtime(probe_hit).key, "860000000000001")
+    probe_noport = SimpleNamespace(imei="", group="1-1.2", port="/dev/ttyACM5", kind="luatos")
+    check("探测对号：IMEI 丢失按端口命中", gw2._match_runtime(probe_noport).key, "860000000000001")
+    probe_moved = SimpleNamespace(imei="", group="1-1.2", port="/dev/ttyACM20", kind="luatos")
+    check("探测对号：换口后按拓扑组命中", gw2._match_runtime(probe_moved).key, "860000000000001")
+    probe_new = SimpleNamespace(imei="", group="1-9.9", port="/dev/ttyACM30", kind="luatos")
+    check("探测对号：全新设备返回 None", gw2._match_runtime(probe_new), None)
+
     print()
     if FAILED:
         print(f"{len(FAILED)} 项失败:")

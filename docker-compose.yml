@@ -9,7 +9,7 @@ services:
         # 源不通时构建会自动按 FALLBACK 列表重试，不必手动逐个试
         PIP_INDEX: ${PIP_INDEX:-https://mirrors.aliyun.com/pypi/simple}
         PIP_FALLBACK_INDEXES: ${PIP_FALLBACK_INDEXES:-https://mirrors.cloud.tencent.com/pypi/simple https://pypi.org/simple}
-    image: sms-gateway:${TAG:-1.1.12}
+    image: sms-gateway:${TAG:-1.1.16}
     container_name: sms-gateway
     restart: unless-stopped
     init: true
@@ -38,11 +38,23 @@ services:
     group_add:
       - dialout
 
+    # 自建推送域名在局域网里经常解析不到「真地址」：路由器上的代理/分流把 DNS
+    # 全接管了，任何域名（连查 223.5.5.5 也一样）都返回 198.18.x.x 这类 fake-ip，
+    # 容器直连必然 TLS 握手 EOF —— 而手机切 5G 用运营商 DNS 访问同一域名完全正常，
+    # 所以「公网能通」不代表容器能通。把域名钉到内网入口即可绕开。
+    #   启用：在 .env 里设 WEBHOOK_HOST=bark.example.com、WEBHOOK_HOST_IP=192.168.1.1
+    #        （IP 填反代入口所在机器，Lucky/nginx 在路由器上就填路由器 LAN IP）
+    #   不设：默认值是保留域名（RFC 2606，永不解析）+ 回环地址，等于不起作用
+    extra_hosts:
+      - "${WEBHOOK_HOST:-webhook.invalid}:${WEBHOOK_HOST_IP:-127.0.0.1}"
+
     environment:
       MODEM_PORT: "${MODEM_PORT:-auto}"
       MODEM_PORTS: "${MODEM_PORTS:-}"
       MODEM_BAUD: "${MODEM_BAUD:-115200}"
       MODEM_PROTOCOL: "${MODEM_PROTOCOL:-auto}"
+      MODEM_DBG_PORT: "${MODEM_DBG_PORT:-auto}"
+      PDU_DECODE: "${PDU_DECODE:-1}"
       MODEM_MOCK: "${MODEM_MOCK:-0}"
       MODEM_MOCK_COUNT: "${MODEM_MOCK_COUNT:-1}"
       SMS_STORAGE: "${SMS_STORAGE:-SM}"

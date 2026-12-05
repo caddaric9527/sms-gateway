@@ -14,7 +14,7 @@
 -- 依赖：LuatOS 内核需包含 sms / mobile / uart / json 库
 
 PROJECT = "sms_bridge"
-VERSION = "1.1.1"
+VERSION = "1.1.3"
 
 local UART_ID = uart.VUART_0          -- USB 虚拟串口；nil 表示本固件不支持
 local HEARTBEAT = 30000               -- 心跳间隔
@@ -218,6 +218,12 @@ local function bridge_body()
     logi("sms 库", sms and "存在" or "缺失")
     if sms then
         pcall(sms.autoLong, true)
+        -- 让内核把原始 PDU 打到 DBG 日志口（1.1.3 起）。
+        -- 内核解字母数字发件人（Google 这类）会把地址长度算成字符数，多读 4 字节，
+        -- 正文整体 32bit 错位成乱码，且这段破坏在模块侧不可逆。网关读到原始 PDU
+        -- 后用自己的解码器还原，所以这一行是「字母发件人不再乱码」的前提。
+        local okd = pcall(sms.debug, true)
+        logi("sms.debug", okd and "on" or "不支持")
     else
         tx("+ERR firmware_missing_sms_lib")
     end

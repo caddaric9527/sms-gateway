@@ -438,3 +438,20 @@ def pdu_length(pdu_hex: str) -> int:
     data = bytes.fromhex(pdu_hex)
     sca_len = data[0]
     return len(data) - 1 - sca_len
+
+
+def looks_garbled(text: str) -> bool:
+    """启发式判断「设备侧把报文解坏了」留下的乱码。
+
+    真实场景（Air780EPM + 字母数字发件人的国际短信）：LuatOS 内核解 7bit
+    alphanumeric 地址时把填充位当字符，整个 PDU 跟着错位，正文里的控制字符
+    被替换成 '?'，于是得到「?#+?J?iJa.?i:ou>...」这类纯 ASCII 但不成词的串。
+    这类文本在设备侧就已损坏，网关无法还原，只能标记出来避免当正常短信转发。
+    """
+    t = (text or "").strip()
+    if len(t) < 8:
+        return False
+    if any("\u4e00" <= ch <= "\u9fff" for ch in t):
+        return False
+    q = t.count("?")
+    return q >= 4 and q / len(t) >= 0.12

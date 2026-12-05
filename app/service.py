@@ -20,6 +20,7 @@ from . import db, forwarder
 from .config import settings
 from .modem import Modem, SmsEntry, create_modem
 from .operator import operator_from_imsi
+from .pdu import looks_garbled
 from .phone import normalize_peer
 
 EventCallback = Callable[[dict], Awaitable[None]]
@@ -168,11 +169,180 @@ class Gateway:
                     asyncio.create_task(self._device_loop(rt), name=f"dev-{rt.key}")
                 )
             await self._refresh_all()
+            # USB 热插拔自愈：没有它，新插/换口的模组必须重启容器才能被认出来
+            if not settings.modem_mock:
+                self._tasks.append(
+                    asyncio.create_task(self._hotplug_loop(), name="hotplug")
+                )
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             self.state["last_error"] = str(exc)
             db.add_log("error", "app", f"设备初始化失败: {exc}")
+
+    async def _hotplug_loop(self) -> None:
+        """周期性增量发现，负责 USB 热插拔与端口漂移。
+
+        旧实现只在「一台设备都没有」时才重探 USB，所以只要还有设备在跑，
+        新插上的模组永远发现不了、端口跳变的也只会一直超时。这里每 20 秒
+        扫一次拓扑：新 IMEI → 建运行时接入；同 IMEI 换口 → 原地重连；
+        全部消失 → 标记离线（保留历史记录，不删设备）。
+        """
+        from .device import detect_devices
+
+        while self._running:
+            await asyncio.sleep(20)
+            try:
+                probes = await asyncio.to_thread(detect_devices, 1, 0.6)
+            except Exception:
+                continue
+
+            if not probes:
+                changed = False
+                for rt in self.devices.values():
+                    if (rt.state or {}).get("connected"):
+                        rt.state["connected"] = False
+                        rt.state["error"] = "USB 已断开"
+                        changed = True
+                if changed:
+                    self._compose_state()
+                    await self.emit({"type": "status", "data": self.state})
+                continue
+
+            touched: list[DeviceRuntime] = []
+            for dev in probes:
+                # 先按「IMEI / 协议口 / 拓扑组」把探测结果对到已有运行时。
+                # 直接拿 key=imei or group 去查是错的：探测阶段 IMEI 经常读不到
+                # （脚本刚起来、PING 抢不到窗口），那一刻 key 会退化成品名，
+                # 查不到就新建一条 —— 结果同一台模组注册两条运行时，
+                # 抢同一个串口，旧的那条永远「PING 超时」，设备列表里翻倍。
+                rt = self._match_runtime(dev)
+                if rt is None:
+                    key = self._unique_key(dev.imei or dev.group)
+                    from .luatos import LuatosModem
+
+                    modem: Modem = (LuatosModem(port=dev.port)
+                                    if dev.kind == "luatos" else Modem(port=dev.port))
+                    rt = DeviceRuntime(key=key, modem=modem, port=dev.port,
+                                       usb_group=dev.group)
+                    self.devices[key] = rt
+                    self._tasks.append(asyncio.create_task(
+                        self._device_loop(rt), name=f"dev-{key}"))
+                    db.add_log("info", "app", f"发现新设备 {key}@{dev.port}")
+                    touched.append(rt)
+                    continue
+
+                # 命中已有运行时：补齐这次才读到的身份信息
+                if dev.imei and rt.device_id != dev.imei:
+                    rt.device_id = dev.imei
+                if dev.group:
+                    rt.usb_group = dev.group
+                if rt.port != dev.port:
+                    await asyncio.to_thread(rt.modem.close)
+                    try:
+                        rt.modem.port = dev.port
+                    except Exception:
+                        pass
+                    rt.port = dev.port
+                    ok = await asyncio.to_thread(rt.modem.open)
+                    db.add_log("info" if ok else "warn", "app",
+                               f"[{rt.device_id or rt.key}] 端口变为 {dev.port}"
+                               + ("" if ok else f"，重连失败: {rt.modem.last_error}"))
+                    touched.append(rt)
+
+            # 历史遗留的重复条目（修复前产生的）在这里收敛掉
+            await self._prune_duplicates()
+
+            for rt in touched:
+                await self._refresh_one(rt)
+            if touched:
+                self._compose_state()
+                await self.emit({"type": "status", "data": self.state})
+
+    def _match_runtime(self, dev) -> DeviceRuntime | None:
+        """把一次探测结果对到已有运行时，避免同一物理模组注册成两台。
+
+        优先级：IMEI → 协议口路径 → 拓扑组。
+        IMEI 最稳（换 USB 口也不变），但探测阶段常读不到（脚本刚启动、串口刚
+        枚举完，PING 抢不到窗口），所以后两级是必需的：协议口在同一时刻物理
+        唯一，拓扑组在 _group_key 走 sysfs 后也唯一。
+        """
+        if dev.imei:
+            for rt in self.devices.values():
+                if rt.device_id == dev.imei:
+                    return rt
+        for rt in self.devices.values():
+            if rt.port and rt.port == dev.port:
+                return rt
+        if dev.group:
+            same = [rt for rt in self.devices.values() if rt.usb_group == dev.group]
+            if len(same) == 1:
+                return same[0]
+        return None
+
+    def _unique_key(self, key: str) -> str:
+        """注册表键冲突时加后缀，绝不允许后发现的覆盖先注册的。"""
+        if key and key not in self.devices:
+            return key or "device"
+        base = key or "device"
+        for idx in range(2, 100):
+            cand = f"{base}#{idx}"
+            if cand not in self.devices:
+                return cand
+        return base
+
+    async def _drop_runtime(self, rt: DeviceRuntime) -> None:
+        """把一个运行时彻底摘掉：停任务、关串口、出注册表。"""
+        self.devices.pop(rt.key, None)
+        for task in [t for t in self._tasks if t.get_name() == f"dev-{rt.key}"]:
+            task.cancel()
+            try:
+                self._tasks.remove(task)
+            except ValueError:
+                pass
+        try:
+            await asyncio.to_thread(rt.modem.close)
+        except Exception:
+            pass
+
+    async def _prune_duplicates(self) -> None:
+        """收敛「同一台模组注册了多条运行时」的重复条目。
+
+        这是修复前遗留的脏数据：早期用 `key = imei or group` 注册，IMEI 读取
+        失败的那一轮就会多注册一条。判重依据取 IMEI（最准）和协议口路径
+        （同一时刻物理唯一），保留「在线 > 有 IMEI > 先注册」的那条。
+        用 port 判重可能误伤吗？不会 —— 两个运行时指向同一个 /dev/ttyACMx
+        本来就不可能同时正常工作，必有一条在「PING 超时」。
+        """
+        def rank(rt: DeviceRuntime) -> tuple:
+            st = rt.state or {}
+            return (1 if st.get("connected") else 0, 1 if rt.device_id else 0)
+
+        for attr in ("device_id", "port"):
+            buckets: dict[str, list[DeviceRuntime]] = {}
+            for rt in list(self.devices.values()):
+                val = str(getattr(rt, attr) or "")
+                if val:
+                    buckets.setdefault(val, []).append(rt)
+            for val, group in buckets.items():
+                if len(group) < 2:
+                    continue
+                group.sort(key=rank, reverse=True)
+                keeper = group[0]
+                for extra in group[1:]:
+                    await self._drop_runtime(extra)
+                    db.add_log("warn", "app",
+                               f"清理重复设备条目 {extra.key}@{extra.port}"
+                               f"（与 {keeper.key} 同属一台模组）")
+                # 保留者如果还顶着拓扑名当 key，顺手归一到 IMEI：
+                # 名字类键会随 USB 口编号漂移，IMEI 不会，重启后仍是同一台。
+                if keeper.device_id and keeper.key != keeper.device_id \
+                        and keeper.device_id not in self.devices:
+                    self.devices.pop(keeper.key, None)
+                    keeper.key = keeper.device_id
+                    self.devices[keeper.key] = keeper
+                    if self.primary_key not in self.devices:
+                        self.primary_key = keeper.key
 
     async def _discover(self, attempts: int = 3) -> None:
         """建立设备注册表：mock 模式造 N 台，真实模式按 USB 拓扑探测。
@@ -205,6 +375,7 @@ class Gateway:
 
         self.devices.clear()
         for key, port, group, modem in found:
+            key = self._unique_key(key)
             self.devices[key] = DeviceRuntime(
                 key=key, modem=modem, port=port, usb_group=group,
             )
@@ -269,6 +440,20 @@ class Gateway:
         st["key"] = rt.key
         st["name"] = rt.name or rt.public_id
         st["last_sync"] = rt.last_sync
+        # 桥接脚本版本：只有 1.1.3 起才有 sms.debug(true)，也就是 PDU 直采的前提。
+        # 把版本暴露到状态里 + 写进操作日志，才能在远端判断「为什么没抓到 PDU」。
+        ver = str((st.get("info") or {}).get("script_version") or "")
+        st["script_version"] = ver
+        prev_ver = str(prev.get("script_version") or "")
+        if ver and ver != prev_ver:
+            try:
+                support_pdu = tuple(int(x) for x in ver.split(".")[:3]) >= (1, 1, 3)
+            except ValueError:
+                support_pdu = False
+            db.add_log("info", "app",
+                       f"[{rt.device_id or rt.port}] 桥接脚本 {ver}"
+                       + ("，PDU 直采可用" if support_pdu
+                          else "，无 PDU 直采能力（需 ≥1.1.3）"))
         rt.state = st
         st["mock"] = settings.modem_mock
 
@@ -336,6 +521,8 @@ class Gateway:
                 "iccid": st.get("iccid") or "",
                 "model": (st.get("info") or {}).get("model") or "",
                 "firmware": (st.get("info") or {}).get("firmware") or "",
+                "script_version": st.get("script_version") or "",
+                "pdu_log": (st.get("info") or {}).get("pdu_log") or "",
                 "error": st.get("error") or "",
                 "last_sync": rt.last_sync,
             })
@@ -507,6 +694,15 @@ class Gateway:
                     })
 
                 processed_indexes.append(entry.index)
+
+                if mid and (decoded.extra or {}).get("pdu_fixed"):
+                    # 设备侧解坏了，但日志口抓到了原始 PDU → 网关自己解对了
+                    db.add_log("info", "sms",
+                               f"[{dev}] 设备侧解码失败，已用原始 PDU 还原正文: {text[:48]}")
+                elif mid and looks_garbled(text):
+                    # 设备侧解码失败且没抓到 PDU：内容已损坏，只能标记
+                    db.add_log("warn", "sms",
+                               f"[{dev}] 收到疑似解码乱码（设备侧 PDU 解析失败，原样入库）: {text[:48]}")
 
                 if mid and complete:
                     row = db.get_message(mid)

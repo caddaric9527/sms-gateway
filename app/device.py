@@ -118,16 +118,28 @@ def _linux_usb_path(port: str) -> str:
 
 
 def _group_key(info) -> str:
-    """取 USB 设备级标识作为分组键；取不到就退化成端口名（各自独立成组）。"""
+    """取 USB 设备级标识作为分组键；取不到就退化成端口名（各自独立成组）。
+
+    顺序很关键：**先 sysfs 拓扑，再 by-id**。
+
+    by-id 依赖模块上报的 iSerial，而合宙 Air780 系列存在 iSerial 撞车
+    （多块板子都报 `000000000001`，本项目用户手上的两台就是）。一旦用 by-id
+    当分组键，两块物理独立的模组会被并进同一组，之后按组做的热插拔判定
+    就会把它们当成同一台，进而抢同一个串口、互相把对方顶掉线的同时
+    又各自注册一条设备记录。
+
+    sysfs 的 `1-1.x` 是 USB 拓扑路径，物理唯一，不受 iSerial 影响。
+    """
     port = str(getattr(info, "device", ""))
-    # 1) by-id：容器里唯一可靠的来源（sysfs 可能不可见）
-    by_id = _linux_serial_by_id(port)
-    if by_id:
-        return by_id
-    # 2) sysfs 拓扑，宿主直跑最准
+    # 1) sysfs 拓扑：物理唯一，最可靠
     usb = _linux_usb_path(port)
     if usb:
         return usb
+    # 2) by-id：sysfs 不可见时（部分容器）的退路；iSerial 撞车时会合并，
+    #    由 _collapse 用 IMEI 再拆开
+    by_id = _linux_serial_by_id(port)
+    if by_id:
+        return by_id
     for attr in ("location", "hwid"):
         raw = getattr(info, attr, "") or ""
         if not raw:

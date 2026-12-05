@@ -100,6 +100,7 @@ def build_modem(fake: FakeSerial) -> LuatosModem:
     fake_module = types.SimpleNamespace(Serial=lambda *a, **k: fake)
     luatos.serial = fake_module
     luatos.settings.modem_port = "FAKE"
+    luatos.settings.pdu_decode = False      # 单测不启日志口线程
     return LuatosModem()
 
 
@@ -160,6 +161,67 @@ def main() -> int:
 
     modem.close()
     check("关闭：连接标记复位", modem.connected is False)
+
+    # ---- 原始 PDU 直采：设备侧解坏的正文用真 PDU 还原 -------------------
+    # 这条 PDU 是「字母数字发件人 Google + 7bit 英文正文」的标准 DELIVER。
+    # 内核解它时会多读 4 字节地址（Google@@@De），正文跟着 32bit 错位成乱码。
+    google_pdu = ("00000BD0C7F7FBCC2E030000629150613250002AC7564C36A3D56CA0F41C947FD7E5"
+                  "A0E3FB7D669741F6B23C6D4E8FC3F4F4DB0D1ABFC96517")
+    garbled = "?#+?J?iJa.?i:ou>f.u2/?O6N?A&Ouvu?u&.v"
+
+    class FakePduReader:
+        def __init__(self, pdus: list[str]) -> None:
+            self.pdus = list(pdus)
+            self.port = "FAKE_DBG"
+
+        def pop_recent(self, *_a, **_k) -> str:
+            return self.pdus.pop(0) if self.pdus else ""
+
+        def stop(self) -> None:
+            pass
+
+    fake2 = FakeSerial()
+    modem2 = build_modem(fake2)
+    assert modem2.open() is True
+    modem2._dbg_readers = [FakePduReader([google_pdu, ""])]
+    fake2._push("+SMS " + json.dumps(
+        {"num": "Google@@@De", "txt": garbled, "ts": int(time.time())}, ensure_ascii=False))
+    time.sleep(0.4)
+    items = modem2.list_sms()
+    check("PDU 直采：取回 1 条", len(items) == 1)
+    if items:
+        d = items[0].decoded
+        check("PDU 直采：发件人还原为 Google", d.sender == "Google", d.sender)
+        check("PDU 直采：正文还原",
+              d.text == "G-123456 is your Google verification code.", d.text)
+        check("PDU 直采：落库的是真 PDU", items[0].pdu == google_pdu, items[0].pdu[:24])
+        check("PDU 直采：标记已修正", (d.extra or {}).get("pdu_fixed") is True)
+        check("PDU 直采：保留设备原文备查",
+              (d.extra or {}).get("module_text") == garbled)
+
+    # 没有 PDU 时不能改写正文（宁可标记，也不能瞎猜）
+    fake2._push("+SMS " + json.dumps(
+        {"num": "Google@@@De", "txt": garbled, "ts": int(time.time())}, ensure_ascii=False))
+    time.sleep(0.4)
+    items = modem2.list_sms()
+    if items:
+        d = items[0].decoded
+        check("无 PDU：正文保持设备原文", d.text == garbled, d.text[:16])
+        check("无 PDU：不误标已修正", not (d.extra or {}).get("pdu_fixed"))
+
+    # 正常短信即使抓到 PDU 也不应该被改（避免配错 PDU 时污染正常内容）
+    modem2._dbg_readers = [FakePduReader([google_pdu])]
+    fake2._push("+SMS " + json.dumps(
+        {"num": "+8613800138000", "txt": "HELLO WORLD TEST 123", "ts": int(time.time())},
+        ensure_ascii=False))
+    time.sleep(0.4)
+    items = modem2.list_sms()
+    if items:
+        check("正文正常：不被 PDU 覆盖", items[0].decoded.text == "HELLO WORLD TEST 123",
+              items[0].decoded.text)
+
+    modem2._dbg_readers = []
+    modem2.close()
 
     # 汇总
     passed = sum(1 for _, ok, _ in results if ok)

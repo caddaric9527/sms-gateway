@@ -38,6 +38,11 @@ class Settings:
     modem_protocol: str = field(default_factory=lambda: _env("MODEM_PROTOCOL", "auto").lower())
     # 短信存储位置：SM=SIM 卡，ME=模块
     sms_storage: str = field(default_factory=lambda: _env("SMS_STORAGE", "SM"))
+    # 原始 PDU 直采：固件 sms.debug(true) 会把 PDU 打进 DBG 日志口，网关用自带的
+    # 解码器还原「设备侧解不出来」的正文（字母数字发件人的国际短信）。
+    # auto=自动在同设备的其它 USB 接口里找；off=关闭；也可直接写端口名
+    modem_dbg_port: str = field(default_factory=lambda: _env("MODEM_DBG_PORT", "auto"))
+    pdu_decode: bool = field(default_factory=lambda: _env_bool("PDU_DECODE", True))
     # SIM 卡 PIN 码：留空=不处理（大多数国内卡默认没开 PIN）。
     # 只在 SIM 明确未就绪时才尝试，且每次启动最多试 2 次——错 3 次卡会被锁，只能用 PUK 解。
     sim_pin: str = field(default_factory=lambda: _env("SIM_PIN", ""))
