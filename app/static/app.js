@@ -411,7 +411,7 @@
     updateTopSub();
     $('msg-input').placeholder = '回复 ' + shortPeer(peer);
     renderThreads();
-    $('sidebar').classList.remove('show');
+    closeSidebar();
     await loadMessages();
     markRead(peer);
   }
@@ -467,7 +467,7 @@
             <path d="M21 11.5a8.38 8.38 0 01-.9 3.8 8.5 8.5 0 01-7.6 4.7 8.38 8.38 0 01-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 01-.9-3.8 8.5 8.5 0 014.7-7.6 8.38 8.38 0 013.8-.9h.5a8.48 8.48 0 018 8v.5z"/>
           </svg>
           <div class="empty-title">选择一个会话</div>
-          <div style="font-size:12px">或点右上角「新短信」直接发送</div>
+          <div style="font-size:12px">${isNarrow() ? '点左上角菜单打开会话列表' : '或点右上角「新短信」直接发送'}</div>
         </div>`;
       $('composer').classList.add('hidden');
       return;
@@ -628,6 +628,12 @@
     } catch (e) { toast(e.message, 'err'); }
   });
   $('btn-clear').addEventListener('click', clearThread);
+  $('btn-menu').addEventListener('click', () => {
+    if ($('sidebar').classList.contains('show')) closeSidebar(); else openSidebar();
+  });
+  $('sidebar-mask').addEventListener('click', closeSidebar);
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeSidebar(); });
+
 
   // ---------------------------------------------------------------- 新短信
   $('btn-compose').addEventListener('click', () => {
@@ -659,6 +665,18 @@
     ]);
     syncDeviceSelects();
   });
+
+  // ---------------------------------------------------------------- 侧栏抽屉
+  // 窄屏侧栏是 translateX(-100%) 的抽屉，没有可用入口就等于「看不到会话列表」。
+  const isNarrow = () => window.matchMedia('(max-width: 860px)').matches;
+  function openSidebar() {
+    $('sidebar').classList.add('show');
+    $('sidebar-mask').classList.add('show');
+  }
+  function closeSidebar() {
+    $('sidebar').classList.remove('show');
+    $('sidebar-mask').classList.remove('show');
+  }
 
   // ---------------------------------------------------------------- 视图切换
   const VIEW_TITLE = { sms: '短信', rules: '转发规则', settings: '设置', logs: '运行日志' };
@@ -699,7 +717,7 @@
 
   document.querySelectorAll('.nav button').forEach((b) => {
     b.addEventListener('click', () => {
-      if (b.dataset.view === 'sms') { setView('sms'); $('sidebar').classList.remove('show'); return; }
+      if (b.dataset.view === 'sms') { setView('sms'); closeSidebar(); return; }
       setView(b.dataset.view);
     });
   });
@@ -1187,8 +1205,12 @@
     const hashView = (location.hash || '').replace('#', '');
     const initView = ['sms', 'rules', 'settings', 'logs'].includes(hashView) ? hashView : 'sms';
     setView(initView);
-    // 自动选第一个会话
-    if (initView === 'sms' && !S.peer && S.threads.length) openThread(S.threads[0].peer);
+    // 宽屏自动进第一个会话；窄屏先停在列表上（否则抽屉关着，等于看不到任何会话）
+    if (initView === 'sms' && isNarrow()) {
+      openSidebar();
+    } else if (initView === 'sms' && !S.peer && S.threads.length) {
+      openThread(S.threads[0].peer);
+    }
   }
 
   setInterval(() => {

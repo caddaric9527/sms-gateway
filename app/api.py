@@ -198,12 +198,24 @@ async def send_message(payload: dict = Body(...)) -> dict:
 
 @router.delete("/messages/{mid}", dependencies=[Depends(auth)])
 async def remove_message(mid: int) -> dict:
-    return {"ok": db.delete_message(mid)}
+    row = db.get_message(mid) or {}
+    ok = db.delete_message(mid)
+    # 留痕：短信一旦删掉就找不回来，至少让「谁在什么时候删了哪条」有据可查
+    if ok:
+        who = row.get("peer") or "?"
+        db.add_log("info", "app", f"删除短信 #{mid}（{who}）")
+    return {"ok": ok}
 
 
 @router.delete("/messages", dependencies=[Depends(auth)])
 async def clear_thread(peer: str) -> dict:
-    return {"ok": True, "deleted": db.clear_messages(peer)}
+    # peer 为空时 clear_messages() 会退化成 `DELETE FROM messages`（删全部）。
+    # 前端漏参数、手工调接口都可能触发，这里直接挡掉。
+    if not peer.strip():
+        raise HTTPException(status_code=400, detail="peer 不能为空，清空会话必须指定号码")
+    n = db.clear_messages(peer)
+    db.add_log("info", "app", f"清空会话 {peer}，删除 {n} 条")
+    return {"ok": True, "deleted": n}
 
 
 @router.post("/messages/{mid}/resend", dependencies=[Depends(auth)])

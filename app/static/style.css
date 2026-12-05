@@ -515,6 +515,10 @@ textarea { resize: vertical; }
 .mono { font-family: var(--mono); }
 .hidden { display: none !important; }
 .desktop-only { display: inline-flex; }
+/* 窄屏才出现（顶栏汉堡按钮），桌面隐藏 */
+.mobile-only { display: none; }
+/* 侧栏抽屉的遮罩：桌面不存在，窄屏打开侧栏时压暗主区并承接点击关闭 */
+.sidebar-mask { display: none; }
 
 @media (max-width: 860px) {
   .app { grid-template-columns: 1fr; }
@@ -524,6 +528,11 @@ textarea { resize: vertical; }
     box-shadow: var(--shadow);
   }
   .sidebar.show { transform: none; }
+  .sidebar-mask.show {
+    display: block; position: fixed; inset: 0; z-index: 39;
+    background: rgba(0, 0, 0, .42); backdrop-filter: blur(1px);
+  }
   .desktop-only { display: none; }
+  .mobile-only { display: inline-flex; }
   .bubble { max-width: 84%; }
 }
